@@ -11,8 +11,11 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+import struct
 import time
 from dataclasses import asdict, dataclass
+
+from .tokens import estimate_tokens
 
 # Columnas de nodes que viajan a RAM, siempre con prefijo de alias para
 # evitar ambigüedad en los JOIN.
@@ -29,6 +32,7 @@ class Metrics:
     promotions: int = 0
     seeds_exact: int = 0
     seeds_fts: int = 0
+    seeds_vector: int = 0         # semillas halladas por la fusión vectorial
     rehydrated: int = 0
     hot_tokens_used: int = 0
     hot_node_count: int = 0
@@ -83,19 +87,115 @@ class TieredMemoryConfig:
     archive_after_seconds: float = 30 * 24 * 3600  # eviction sin acceso -> fría profunda
     per_hop_limit: int = 50            # vecinos promovidos POR nodo de frontera
     flush_every_turns: int = 5
+    # Fase 2 — recuperación híbrida (embeddings + RRF)
+    vector_seed_limit: int = 10        # candidatos KNN por término sembrado
+    # Distancia L2² máxima aceptada en la búsqueda vectorial (sobre vectores
+    # L2-normalizados: 1.0 ≈ coseno 0.5). None = sin umbral: se prioriza
+    # recall sobre precisión. Ajustar por embedder.
+    vector_max_distance: float | None = None
+    rrf_k: int = 60                    # constante de fusión RRF
+    rrf_seed_limit: int = 20           # máx. semillas que aporta la fusión
 
 
 class MemoryPipeline:
-    def __init__(self, db_path: str, config: TieredMemoryConfig | None = None):
+    def __init__(
+        self,
+        db_path: str,
+        config: TieredMemoryConfig | None = None,
+        embedder=None,
+    ):
         self.cfg = config or TieredMemoryConfig()
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
+        self.embedder = embedder
+        self._vec_enabled = False
+        if embedder is not None:
+            self._vec_enabled = self._setup_vec(embedder)
         self.warm_nodes: dict[str, WarmNode] = {}
         self.warm_edges: dict[tuple[str, str, str], float] = {}
         self.dirty_edges: set[tuple[str, str, str]] = set()
         self.hot_node_ids: list[str] = []
         self.metrics = Metrics()
         self._turn = 0
+
+    # ------------------------------------------------------------------ #
+    # Fase 2 — embeddings (sqlite-vec)
+    # ------------------------------------------------------------------ #
+
+    def _setup_vec(self, embedder) -> bool:
+        """Crea la tabla vectorial si sqlite-vec está disponible. Si no, la
+        fase 2 queda desactivada sin romper el pipeline (recuperación solo
+        exacta + FTS5)."""
+        try:
+            import sqlite_vec
+        except ImportError:
+            return False
+        dim = getattr(embedder, "dim", None)
+        if dim is None:
+            # Embedders perezosos (fastembed) revelan la dimensión al primer
+            # uso: forzarlo antes de crear la tabla vec0.
+            dim = len(embedder.embed(["probe"])[0])
+            embedder.dim = dim
+        self.conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(self.conn)
+        finally:
+            self.conn.enable_load_extension(False)
+        self.conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS node_embeddings "
+            f"USING vec0(node_id TEXT, embedding float[{dim}])"
+        )
+        self.conn.commit()
+        return True
+
+    def _pack(self, vec: list[float]) -> bytes:
+        return struct.pack(f"{self.embedder.dim}f", *vec)
+
+    def _store_embedding(self, node_id: str, label: str, summary: str) -> None:
+        if not self._vec_enabled:
+            return
+        text = f"{label}\n{summary}"[:2000]
+        vec = self.embedder.embed([text])[0]
+        self.conn.execute(
+            "DELETE FROM node_embeddings WHERE node_id = ?", (node_id,)
+        )
+        self.conn.execute(
+            "INSERT INTO node_embeddings(node_id, embedding) VALUES (?, ?)",
+            (node_id, self._pack(vec)),
+        )
+
+    def search_similar(self, node_id: str, k: int = 10) -> list[tuple[str, float]]:
+        """Nodos más cercanos a node_id por distancia vectorial (fase 2).
+        Devuelve [(node_id, distance)] o [] si los embeddings están desactivados."""
+        if not self._vec_enabled:
+            return []
+        row = self.conn.execute(
+            "SELECT label, summary FROM nodes WHERE id = ?", (node_id,)
+        ).fetchone()
+        if row is None:
+            return []
+        vec = self.embedder.embed([f"{row['label']}\n{row['summary']}"[:2000]])[0]
+        rows = self.conn.execute(
+            """SELECT node_id, distance FROM node_embeddings
+                WHERE embedding MATCH ? AND k = ? ORDER BY distance""",
+            (self._pack(vec), k),
+        ).fetchall()
+        return [(r["node_id"], r["distance"]) for r in rows]
+
+    def _vector_search(self, term: str, k: int) -> list[str]:
+        """IDs de los k nodos más cercanos al término, en orden de cercanía.
+        Si vector_max_distance está fijado, descarta los más lejanos."""
+        if not self._vec_enabled:
+            return []
+        vec = self.embedder.embed([term[:2000]])[0]
+        rows = self.conn.execute(
+            """SELECT node_id, distance FROM node_embeddings
+                WHERE embedding MATCH ? AND k = ? ORDER BY distance""",
+            (self._pack(vec), k),
+        ).fetchall()
+        if self.cfg.vector_max_distance is not None:
+            rows = [r for r in rows if r["distance"] <= self.cfg.vector_max_distance]
+        return [r["node_id"] for r in rows]
 
     # ------------------------------------------------------------------ #
     # Ingesta (helpers mínimos para poblar la capa fría)
@@ -112,7 +212,7 @@ class MemoryPipeline:
     ) -> None:
         now = int(time.time())
         if token_cost is None:
-            token_cost = max(1, len(full_content or summary) // 4)
+            token_cost = estimate_tokens(full_content or summary)
         self.conn.execute(
             """
             INSERT INTO nodes (id, node_type, label, summary, full_content, token_cost,
@@ -128,6 +228,7 @@ class MemoryPipeline:
             (node_id, node_type, label, summary, full_content, token_cost, now, now),
         )
         self.conn.commit()
+        self._store_embedding(node_id, label, summary)
 
     def add_edge(self, source_id: str, target_id: str, relation: str, weight: float = 0.5) -> None:
         self.conn.execute(
@@ -250,6 +351,8 @@ class MemoryPipeline:
         # Paso 2 — fallback FTS5 para términos sin match exacto (recall de
         # paráfrasis/variaciones de acentuación). Los términos se envían entre
         # comillas dobles escapadas para que no rompan la sintaxis MATCH.
+        # Las listas quedan ordenadas por bm25 para la fusión RRF del paso 2b.
+        fts_ranked: list[str] = []
         for term in terms:
             match = '"' + term.replace('"', '""') + '"'
             fts_rows = cur.execute(
@@ -257,6 +360,7 @@ class MemoryPipeline:
                 SELECT n.* FROM nodes n
                   JOIN nodes_fts f ON f.rowid = n.rowid
                  WHERE nodes_fts MATCH ? AND n.is_archived = 0
+                 ORDER BY bm25(nodes_fts)
                  LIMIT 20
                 """,
                 (match,),
@@ -267,6 +371,7 @@ class MemoryPipeline:
                   JOIN node_aliases a ON a.node_id = n.id
                   JOIN aliases_fts  f ON f.rowid = a.rowid
                  WHERE aliases_fts MATCH ? AND n.is_archived = 0
+                 ORDER BY bm25(aliases_fts)
                  LIMIT 20
                 """,
                 (match,),
@@ -275,7 +380,48 @@ class MemoryPipeline:
                 if r["id"] not in found:
                     found.add(r["id"])
                     self.metrics.seeds_fts += 1
+                if r["id"] not in fts_ranked:
+                    fts_ranked.append(r["id"])
                 self._warm_up(r, relevance=0.8)
+
+        # Paso 2b — búsqueda vectorial por término (fase 2).
+        vec_ranked: list[str] = []
+        if self._vec_enabled:
+            for term in terms:
+                for nid in self._vector_search(term, self.cfg.vector_seed_limit):
+                    if nid not in vec_ranked:
+                        vec_ranked.append(nid)
+
+        # Paso 2c — fusión RRF de las listas ordenadas (FTS5 + vector).
+        # score(d) = Σ 1/(rrf_k + rank(d)); las fusionadas entran como
+        # semillas con relevancia proporcional a su score.
+        if self._vec_enabled and (fts_ranked or vec_ranked):
+            fused: dict[str, float] = {}
+            for ranked in (fts_ranked, vec_ranked):
+                for rank, nid in enumerate(ranked):
+                    fused[nid] = fused.get(nid, 0.0) + 1.0 / (self.cfg.rrf_k + rank + 1)
+            top = sorted(fused.items(), key=lambda x: x[1], reverse=True)[
+                : self.cfg.rrf_seed_limit
+            ]
+            max_score = top[0][1] if top else 0.0
+            for nid, score in top:
+                relevance = 0.9 * score / max_score
+                if nid in found:
+                    node = self.warm_nodes.get(nid)
+                    if node is not None:
+                        node.contextual_relevance = max(
+                            node.contextual_relevance, relevance
+                        )
+                else:
+                    row = cur.execute(
+                        f"SELECT {_NODE_COLS} FROM nodes n "
+                        "WHERE n.id = ? AND n.is_archived = 0",
+                        (nid,),
+                    ).fetchone()
+                    if row is not None:
+                        found.add(nid)
+                        self.metrics.seeds_vector += 1
+                        self._warm_up(row, relevance=relevance)
 
         # Paso 3 — expansión del vecindario EN LOS DOS SENTIDOS de la arista,
         # con límite POR nodo de frontera (ROW_NUMBER particionado), no global:

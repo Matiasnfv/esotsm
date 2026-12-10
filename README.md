@@ -9,21 +9,30 @@ Memoria jerárquica en tres capas para agentes LLM: **Contexto (caliente) ↔ RA
 coldmemory/
   schema.py     Esquema SQLite v2 (WAL, columnas generadas, FTS5, migraciones)
   pipeline.py   WarmNode, TieredMemoryConfig, Metrics, MemoryPipeline
+  tokens.py     Estimación de tokens (tiktoken cl100k_base + fallback)
+  embeddings.py Embedders (fastembed/ONNX multilingüe, hashing offline)
 tests/
-  test_pipeline.py   Invariantes: desalojo, presupuesto caliente, grafo, persistencia
+  test_pipeline.py    Invariantes: desalojo, presupuesto caliente, grafo, persistencia
+  test_embeddings.py  Tokens, embeddings, recuperación híbrida RRF
 ```
 
 ## Uso
 
 ```python
-from coldmemory import MemoryPipeline, TieredMemoryConfig, init_db
+from coldmemory import MemoryPipeline, TieredMemoryConfig, create_embedder, init_db
 import sqlite3
 
 conn = sqlite3.connect("memory.db")
 init_db(conn)                      # crea el esquema v2 si la base es nueva
 conn.close()
 
-pipeline = MemoryPipeline("memory.db", TieredMemoryConfig())
+# Sin embedder: recuperación exacta + FTS5.
+# Con embedder (fase 2): además búsqueda vectorial y fusión RRF.
+pipeline = MemoryPipeline(
+    "memory.db",
+    TieredMemoryConfig(),
+    embedder=create_embedder("fastembed"),   # "auto" | "hash" | "none"
+)
 
 # Ingesta
 pipeline.upsert_node("proj-x", "anchor", "Proyecto X", "contexto del proyecto")
@@ -53,3 +62,6 @@ python -m pytest tests/
 - Python ≥ 3.10
 - SQLite ≥ 3.31 (columnas generadas) con FTS5 — el `sqlite3` estándar de
   CPython incluye ambos.
+- Opcionales para la fase 2 (embeddings): `sqlite-vec` y `fastembed`. Sin
+  ellos, el pipeline funciona con recuperación exacta + FTS5.
+- `tiktoken` para conteo exacto de tokens; sin él, heurística de fallback.

@@ -35,7 +35,7 @@ CREATE TABLE nodes (
     label_lc          TEXT GENERATED ALWAYS AS (lower(label)) STORED,
     summary           TEXT NOT NULL,        -- versión compacta (RAM / vista rápida)
     full_content      TEXT,                 -- contenido completo (solo hojas; NULL en conceptos)
-    token_cost        INTEGER NOT NULL,     -- tokens estimados de full_content, o de summary
+    token_cost        INTEGER NOT NULL,     -- tokens estimados (tiktoken cl100k_base; ver §1.3)
     base_weight       REAL NOT NULL DEFAULT 0.5,  -- importancia acumulada [0.0 - 1.0], decae con el tiempo
     access_count      INTEGER NOT NULL DEFAULT 0,
     last_accessed_at  INTEGER NOT NULL,     -- Unix timestamp
@@ -118,19 +118,43 @@ END;
 Los triggers de `nodes_au` están acotados a `UPDATE OF label, summary`: los
 updates de pesos/fechas (frecuentes) no tocan el índice invertido.
 
-### 1.2 Embeddings (opcional, fase 2)
+### 1.2 Embeddings (fase 2 — implementada)
 
-Con [sqlite-vec](https://github.com/asg017/sqlite-vec) se agrega recall semántico:
+Con [sqlite-vec](https://github.com/asg017/sqlite-vec) se agrega recall semántico.
+La tabla se crea en la conexión cuando hay embedder y la extensión está
+disponible (`node_id` es columna auxiliar, no PK: vec0 no admite PK de texto):
 
 ```sql
 CREATE VIRTUAL TABLE node_embeddings USING vec0 (
-    node_id   TEXT PRIMARY KEY,
-    embedding float[768]
+    node_id   TEXT,
+    embedding float[384]          -- dimensión del embedder (MiniLM multilingüe)
 );
 ```
 
-Recuperación híbrida recomendada: fusión por RRF de (a) FTS5/BM25, (b) similitud
-coseno de embeddings, (c) expansión por grafo. Ver §9.
+Embedders (`coldmemory/embeddings.py`):
+
+- `FastEmbedEmbedder` (default): MiniLM multilingüe vía fastembed/ONNX, 384 dims,
+  español e inglés. El modelo (~120 MB) se descarga y cachea al primer uso.
+- `HashingEmbedder`: fallback determinista offline (palabras + trigramas con
+  hashing, L2-normalizado). Similitud léxica, no semántica; sirve para tests.
+- Cualquier objeto con `dim` y `embed(texts)` es un embedder válido.
+
+Recuperación híbrida en `promote_from_ssd`:
+
+1. Listas ordenadas: FTS5 por `bm25()` y búsqueda KNN vectorial por término.
+2. Fusión **RRF**: `score(d) = Σ 1/(rrf_k + rank(d))` sobre ambas listas.
+3. Las fusionadas entran como semillas con relevancia `0.9 · score/max_score`.
+4. La expansión por grafo corre igual sobre las semillas resultantes.
+
+Config: `vector_seed_limit` (KNN por término), `rrf_k`, `rrf_seed_limit` y
+`vector_max_distance` (umbral L2² opcional; `None` = recall sobre precisión).
+
+### 1.3 Estimación de tokens
+
+`token_cost` se calcula con **tiktoken** (`cl100k_base`) vía
+`coldmemory/tokens.py:estimate_tokens()`. Si tiktoken no está disponible,
+fallback heurístico: caracteres CJK ≈ 1 token, el resto ≈ 4 chars/token.
+`upsert_node` usa el estimador real cuando `token_cost` no se pasa a mano.
 
 ---
 
@@ -659,6 +683,7 @@ promotions` (calidad del match exacto), `hot_tokens_used / max_hot_tokens`
 
 ## 9. Roadmap
 
-1. **Fase 2 — embeddings:** tabla `node_embeddings` (sqlite-vec), fusión RRF de FTS5 + vector + grafo para semillas y expansión.
+1. ~~**Fase 2 — embeddings:**~~ **implementada** (tabla `node_embeddings` con
+   sqlite-vec, fusión RRF de FTS5 + vector para semillas; ver §1.2).
 2. **Fase 3 — aristas aprendidas:** inferir relaciones de co-acceso (nodos usados juntos en el mismo contexto reciben aristas nuevas con peso inicial bajo).
-3. **Fase 4 — compactación:** job periódico que consolidca los checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), purga aliases huérfanos y re-normaliza pesos.
+3. **Fase 4 — compactación:** job periódico que consolida los checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), purga aliases y embeddings huérfanos, y re-normaliza pesos.
