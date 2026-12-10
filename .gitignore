@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Entornos virtuales
+.venv/
+venv/
+
+# pytest / cobertura
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Bases de datos SQLite (datos de memoria del agente)
+*.db
+*.db-wal
+*.db-shm
+
+# Editores / SO
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
