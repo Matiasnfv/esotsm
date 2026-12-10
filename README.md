@@ -15,6 +15,7 @@ tests/
   test_pipeline.py    Invariantes: desalojo, presupuesto caliente, grafo, persistencia
   test_embeddings.py  Tokens, embeddings, recuperación híbrida RRF
   test_coaccess.py    Aprendizaje de aristas por co-acceso (fase 3)
+  test_compact.py     Compactación: huérfanos, WAL checkpoint, FK (fase 4)
 ```
 
 ## Uso
@@ -51,6 +52,10 @@ pipeline.cool_down_turn()                           # decaimiento + flush perió
 pipeline.stats()      # métricas para ajustar los pesos de scoring
 pipeline.close()      # vuelca estado pendiente y cierra
 ```
+
+Mantenimiento (fase 4): `pipeline.compact()` purga huérfanos, consolidada el
+WAL y re-normaliza pesos; `pipeline.delete_node(id)` borra nodos (las FK
+activas limpian aristas y aliases en cascade).
 
 ## Tests
 

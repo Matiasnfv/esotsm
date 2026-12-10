@@ -39,6 +39,7 @@ class Metrics:
     evictions: int = 0
     archived_on_evict: int = 0
     learned_edges: int = 0           # aristas 'co_usado' creadas (fase 3)
+    compactions: int = 0             # veces que corrió compact() (fase 4)
     flushes: int = 0
 
     def snapshot(self) -> dict:
@@ -102,6 +103,8 @@ class TieredMemoryConfig:
     coaccess_initial_weight: float = 0.1
     coaccess_relation: str = "co_usado"
     coaccess_max_pairs: int = 500      # techo de pares por turno (el costo es O(n^2))
+    # Fase 4 — compactación
+    compact_vacuum: bool = False       # VACUUM recupera espacio pero es costoso
 
 
 class MemoryPipeline:
@@ -114,6 +117,10 @@ class MemoryPipeline:
         self.cfg = config or TieredMemoryConfig()
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
+        # FK activas: ON DELETE CASCADE limpia aristas/aliases al borrar nodos
+        # (SQLite las trae apagadas por defecto). El pragma es no-op dentro de
+        # una transacción, por eso se fija apenas abierta la conexión.
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self.embedder = embedder
         self._vec_enabled = False
         if embedder is not None:
@@ -687,7 +694,68 @@ class MemoryPipeline:
         return len(rows)
 
     # ------------------------------------------------------------------ #
-    # 5. OBSERVABILIDAD Y CIERRE
+    # 5. MANTENIMIENTO: compactación (fase 4)
+    # ------------------------------------------------------------------ #
+
+    def delete_node(self, node_id: str) -> None:
+        """Borra un nodo de la capa fría. Con foreign_keys activas, sus aristas
+        y aliases caen en cascade; los embeddings y co-accesos huérfanos se
+        purgan en compact() (vec0 no soporta FK)."""
+        self.conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+        self.conn.commit()
+
+    def compact(self, vacuum: bool | None = None) -> dict:
+        """Compacta la capa fría. Operación idempotente y barata; pensada
+        para correr periódicamente (p. ej. al cerrar el proceso o por cron).
+
+        1. Purga huérfanos: aliases, co-accesos y embeddings que referencian
+           nodos inexistentes (borrados con FK apagadas o por vec0 sin cascade).
+        2. Re-normaliza pesos: clamp defensivo de base_weight a [0, 1].
+        3. Consolidada el log WAL (PRAGMA wal_checkpoint(TRUNCATE)).
+        4. Opcional: VACUUM para recuperar espacio (costoso; opt-in vía
+           parámetro o cfg.compact_vacuum).
+
+        Devuelve un reporte con filas purgadas y el estado del checkpoint WAL.
+        """
+        report: dict = {}
+        report["orphan_aliases"] = self.conn.execute(
+            "DELETE FROM node_aliases "
+            "WHERE node_id NOT IN (SELECT id FROM nodes)"
+        ).rowcount
+        report["orphan_coaccess"] = self.conn.execute(
+            "DELETE FROM coaccess_stats "
+            "WHERE left_id NOT IN (SELECT id FROM nodes) "
+            "OR right_id NOT IN (SELECT id FROM nodes)"
+        ).rowcount
+        if self._vec_enabled:
+            report["orphan_embeddings"] = self.conn.execute(
+                "DELETE FROM node_embeddings "
+                "WHERE node_id NOT IN (SELECT id FROM nodes)"
+            ).rowcount
+        else:
+            report["orphan_embeddings"] = 0
+        report["weights_clamped"] = self.conn.execute(
+            "UPDATE nodes SET base_weight = MIN(1.0, MAX(0.0, base_weight)) "
+            "WHERE base_weight > 1.0 OR base_weight < 0.0"
+        ).rowcount
+        self.conn.commit()
+
+        do_vacuum = self.cfg.compact_vacuum if vacuum is None else vacuum
+        if do_vacuum:
+            self.conn.execute("VACUUM")
+
+        wal = self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        report["wal_checkpoint"] = {
+            "busy": wal[0],
+            "log_frames": wal[1],
+            "checkpointed_frames": wal[2],
+        }
+        report["vacuum"] = do_vacuum
+        self.metrics.compactions += 1
+        return report
+
+    # ------------------------------------------------------------------ #
+    # 6. OBSERVABILIDAD Y CIERRE
     # ------------------------------------------------------------------ #
 
     def stats(self) -> dict:

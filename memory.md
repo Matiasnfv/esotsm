@@ -182,6 +182,23 @@ Config: `coaccess_learning`, `coaccess_min_count`, `coaccess_initial_weight`,
 aprendidas participan de la promoción normal (difusión sin dirección) y de la
 refuerzada por uso.
 
+### 1.5 Compactación y mantenimiento (fase 4)
+
+`MemoryPipeline.compact()` es idempotente y barato; se pensó para correr
+periódicamente (al cerrar el proceso o por cron):
+
+1. **Purga de huérfanos:** aliases, co-accesos y embeddings que referencian
+   nodos inexistentes (`delete_node()` + FK activas limpian en cascade lo que
+   se puede; vec0 no soporta FK, por eso los embeddings se purgan acá).
+2. **Re-normalización de pesos:** clamp defensivo de `base_weight` a [0, 1].
+3. **Checkpoint WAL:** `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar el log.
+4. **VACUUM opcional** (`compact_vacuum` o argumento): recupera espacio, pero
+   es costoso — opt-in.
+
+Devuelve un reporte con filas purgadas y el estado del checkpoint. El pipeline
+abre sus conexiones con `PRAGMA foreign_keys = ON` (SQLite las trae apagadas
+por defecto), de modo que `ON DELETE CASCADE` funciona de verdad.
+
 ---
 
 ## 2. Estructuras en memoria (RAM tibia y contexto caliente)
@@ -709,4 +726,6 @@ promotions` (calidad del match exacto), `hot_tokens_used / max_hot_tokens`
 2. ~~**Fase 3 — aristas aprendidas:**~~ **implementada** (tabla `coaccess_stats`,
    aristas `co_usado` creadas automáticamente al superar `coaccess_min_count`
    co-accesos sin arista previa en ninguna dirección; peso inicial bajo).
-3. **Fase 4 — compactación:** job periódico que consolida los checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), purga aliases y embeddings huérfanos, y re-normaliza pesos.
+3. ~~**Fase 4 — compactación:**~~ **implementada** (`compact()`: purga de
+   huérfanos en aliases/co-acceso/embeddings, clamp de pesos, checkpoint WAL
+   TRUNCATE y VACUUM opt-in; ver §1.5).
