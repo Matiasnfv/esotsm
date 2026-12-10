@@ -6,13 +6,17 @@ Versión de esquema 2:
 - weight_updated_at para el decaimiento exponencial de base_weight.
 - Índice de aristas en ambas direcciones.
 - Tablas FTS5 con triggers sincronizados (remove_diacritics).
+
+Versión 3:
+- coaccess_stats: contador de co-acceso por par de nodos (fase 3, aprendizaje
+  de aristas). Pares normalizados con left_id < right_id.
 """
 
 from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _PRAGMAS = """
 PRAGMA journal_mode = WAL;
@@ -110,10 +114,24 @@ CREATE TRIGGER aliases_ad AFTER DELETE ON node_aliases BEGIN
 END;
 """
 
+_COACCESS_DDL = """
+-- Fase 3: estadísticas de co-acceso para aprender aristas.
+-- Pares normalizados (left_id < right_id).
+CREATE TABLE coaccess_stats (
+    left_id   TEXT NOT NULL,
+    right_id  TEXT NOT NULL,
+    count     INTEGER NOT NULL DEFAULT 0,
+    last_at   INTEGER NOT NULL,
+    PRIMARY KEY (left_id, right_id),
+    FOREIGN KEY (left_id) REFERENCES nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY (right_id) REFERENCES nodes(id) ON DELETE CASCADE
+);
+"""
+
 
 def create_schema(conn: sqlite3.Connection) -> None:
-    """Crea el esquema v2 completo (base de datos nueva)."""
-    conn.executescript(_PRAGMAS + _CORE_DDL + _FTS_DDL)
+    """Crea el esquema v3 completo (base de datos nueva)."""
+    conn.executescript(_PRAGMAS + _CORE_DDL + _FTS_DDL + _COACCESS_DDL)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
@@ -121,14 +139,19 @@ def create_schema(conn: sqlite3.Connection) -> None:
 def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Inicializa o valida la base de datos según PRAGMA user_version.
 
-    - user_version = 0: crea el esquema v2 desde cero.
+    - user_version = 0: crea el esquema v3 desde cero.
+    - user_version = 2: migración a v3 (agrega coaccess_stats).
     - user_version = SCHEMA_VERSION: no-op.
-    - versión intermedia: migración pendiente (forward-only); se informa el
-      error explícitamente para no corruptar datos.
+    - cualquier otra versión intermedia: error explícito (migración
+      forward-only pendiente) para no corruptar datos.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == 0:
         create_schema(conn)
+    elif version == 2:
+        conn.executescript(_COACCESS_DDL)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
     elif version > SCHEMA_VERSION:
         raise RuntimeError(
             f"La base de datos (v{version}) es más nueva que este código (v{SCHEMA_VERSION})"

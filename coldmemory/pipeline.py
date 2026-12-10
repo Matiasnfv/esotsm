@@ -38,6 +38,7 @@ class Metrics:
     hot_node_count: int = 0
     evictions: int = 0
     archived_on_evict: int = 0
+    learned_edges: int = 0           # aristas 'co_usado' creadas (fase 3)
     flushes: int = 0
 
     def snapshot(self) -> dict:
@@ -95,6 +96,12 @@ class TieredMemoryConfig:
     vector_max_distance: float | None = None
     rrf_k: int = 60                    # constante de fusión RRF
     rrf_seed_limit: int = 20           # máx. semillas que aporta la fusión
+    # Fase 3 — aprendizaje de aristas por co-acceso
+    coaccess_learning: bool = True     # registrar pares usados juntos en el contexto caliente
+    coaccess_min_count: int = 3        # co-accesos necesarios para crear la arista
+    coaccess_initial_weight: float = 0.1
+    coaccess_relation: str = "co_usado"
+    coaccess_max_pairs: int = 500      # techo de pares por turno (el costo es O(n^2))
 
 
 class MemoryPipeline:
@@ -601,8 +608,83 @@ class MemoryPipeline:
                 node.contextual_relevance *= self.cfg.decay_factor
             self._decay_weight(node, now)
         self._turn += 1
+        if self.cfg.coaccess_learning:
+            self._record_coaccess()
+            self.learn_edges()
         if self._turn % self.cfg.flush_every_turns == 0:
             self.flush_to_disk()
+
+    # ------------------------------------------------------------------ #
+    # Fase 3 — aprendizaje de aristas por co-acceso
+    # ------------------------------------------------------------------ #
+
+    def _record_coaccess(self) -> None:
+        """Cuenta los pares de nodos que estuvieron juntos en el contexto
+        caliente del turno. Pares normalizados (left < right)."""
+        ids = [i for i in self.hot_node_ids if i in self.warm_nodes]
+        n = len(ids)
+        if n < 2:
+            return
+        if n * (n - 1) // 2 > self.cfg.coaccess_max_pairs:
+            return  # contexto demasiado grande: omitir el registro de este turno
+        now = int(time.time())
+        for i in range(n):
+            for j in range(i + 1, n):
+                a, b = sorted((ids[i], ids[j]))
+                self.conn.execute(
+                    """
+                    INSERT INTO coaccess_stats (left_id, right_id, count, last_at)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(left_id, right_id) DO UPDATE SET
+                        count = count + 1, last_at = excluded.last_at
+                    """,
+                    (a, b, now),
+                )
+        self.conn.commit()
+
+    def learn_edges(self) -> int:
+        """Crea aristas 'co_usado' para pares con co-acceso >= umbral que
+        todavía no tienen arista en ninguna dirección. Devuelve cuántas creó.
+
+        Las aristas aprendidas entran con peso inicial bajo: la difusión de
+        relevancia ya las trata sin dirección, así que basta una.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT c.left_id, c.right_id
+              FROM coaccess_stats c
+             WHERE c.count >= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM edges e
+                    WHERE (e.source_id = c.left_id AND e.target_id = c.right_id)
+                       OR (e.source_id = c.right_id AND e.target_id = c.left_id)
+               )
+               AND EXISTS (SELECT 1 FROM nodes n
+                            WHERE n.id = c.left_id AND n.is_archived = 0)
+               AND EXISTS (SELECT 1 FROM nodes n
+                            WHERE n.id = c.right_id AND n.is_archived = 0)
+            """,
+            (self.cfg.coaccess_min_count,),
+        ).fetchall()
+        now = int(time.time())
+        for r in rows:
+            self.conn.execute(
+                """
+                INSERT INTO edges (source_id, target_id, relation, weight, last_used_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    r["left_id"],
+                    r["right_id"],
+                    self.cfg.coaccess_relation,
+                    self.cfg.coaccess_initial_weight,
+                    now,
+                ),
+            )
+        if rows:
+            self.conn.commit()
+        self.metrics.learned_edges += len(rows)
+        return len(rows)
 
     # ------------------------------------------------------------------ #
     # 5. OBSERVABILIDAD Y CIERRE

@@ -17,7 +17,7 @@ Contexto (Caliente)  ←→  RAM (Tibia)  ←→  SSD (Fría)
 
 ## 1. Esquema de datos (SSD — memoria fría persistente)
 
-SQLite en modo WAL. Versión de esquema `2` (ver migraciones en §6).
+SQLite en modo WAL. Versión de esquema `3` (ver migraciones en §6).
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -74,6 +74,18 @@ CREATE TABLE edges (
 -- Índices en AMBAS direcciones: la promoción recorre el grafo en los dos sentidos.
 CREATE INDEX idx_edges_source ON edges(source_id, weight DESC, last_used_at DESC);
 CREATE INDEX idx_edges_target ON edges(target_id, weight DESC, last_used_at DESC);
+
+-- Fase 3: estadísticas de co-acceso para aprender aristas.
+-- Pares normalizados (left_id < right_id).
+CREATE TABLE coaccess_stats (
+    left_id   TEXT NOT NULL,
+    right_id  TEXT NOT NULL,
+    count     INTEGER NOT NULL DEFAULT 0,
+    last_at   INTEGER NOT NULL,
+    PRIMARY KEY (left_id, right_id),
+    FOREIGN KEY (left_id)  REFERENCES nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY (right_id) REFERENCES nodes(id) ON DELETE CASCADE
+);
 ```
 
 ### 1.1 Búsqueda textual (FTS5)
@@ -155,6 +167,20 @@ Config: `vector_seed_limit` (KNN por término), `rrf_k`, `rrf_seed_limit` y
 `coldmemory/tokens.py:estimate_tokens()`. Si tiktoken no está disponible,
 fallback heurístico: caracteres CJK ≈ 1 token, el resto ≈ 4 chars/token.
 `upsert_node` usa el estimador real cuando `token_cost` no se pasa a mano.
+
+### 1.4 Aprendizaje de aristas por co-acceso (fase 3)
+
+El grafo no solo se declara: también se aprende. En cada cierre de turno,
+`_record_coaccess()` cuenta los pares de nodos que estuvieron juntos en el
+contexto caliente (tabla `coaccess_stats`, pares normalizados left < right).
+`learn_edges()` crea aristas `co_usado` con peso inicial bajo (`coaccess_initial_weight`)
+para todo par que acumuló `coaccess_min_count` co-accesos y **no** tiene ya una
+arista en ninguna dirección; nodos archivados se excluyen.
+
+Config: `coaccess_learning`, `coaccess_min_count`, `coaccess_initial_weight`,
+`coaccess_relation`, `coaccess_max_pairs` (techo O(n²) por turno). Las aristas
+aprendidas participan de la promoción normal (difusión sin dirección) y de la
+refuerzada por uso.
 
 ---
 
@@ -570,7 +596,7 @@ class MemoryPipeline:
 1. **Extracción:** se extraen entidades/palabras clave del prompt del usuario (`turn_keywords`).
 2. **Cache hit / miss:** si los términos ya están en `warm_nodes` con buena relevancia, se arma el contexto directo desde RAM; si hay términos nuevos (*cache miss*), se llama a `promote_from_ssd()` (match exacto → FTS5 → expansión bidireccional del vecindario, rehidratando archivados).
 3. **Armado de contexto caliente:** `build_hot_context()` llena hasta `max_hot_tokens` por densidad de utilidad (con segunda pasada para nodos chicos), incrementa `access_count`, refuerza peso y aristas.
-4. **Cierre de turno:** `cool_down_turn()` atenúa la relevancia contextual de lo no usado, decae `base_weight` y, cada `flush_every_turns` turnos, persiste pesos y aristas (`flush_to_disk()`).
+4. **Cierre de turno:** `cool_down_turn()` atenúa la relevancia contextual de lo no usado, decae `base_weight`, registra el co-acceso de los nodos del contexto caliente (fase 3) y, cada `flush_every_turns` turnos, persiste pesos y aristas (`flush_to_disk()`).
 5. **Apagado:** siempre llamar a `flush_to_disk()` antes de cerrar el proceso.
 
 ---
@@ -578,38 +604,33 @@ class MemoryPipeline:
 ## 6. Migraciones de esquema
 
 ```python
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-def init_db(conn: sqlite3.Connection) -> None:
+def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Aplica migraciones forward-only y fija PRAGMA user_version."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version < 2:
-        # v1 -> v2: columnas generadas label_lc/alias_lc, weight_updated_at,
-        # idx_edges_target, tablas FTS5 y triggers.
-        # SQLite no permite ADD COLUMN de columnas generadas de forma
-        # portable: el camino seguro es tabla nueva + copiado + rename.
-        conn.executescript("""
-            BEGIN;
-            ALTER TABLE nodes    RENAME TO nodes_v1;
-            ALTER TABLE node_aliases RENAME TO node_aliases_v1;
-            -- (crear nodes / node_aliases con el DDL de §1)
-            INSERT INTO nodes SELECT id, node_type, label, summary, full_content,
-                                       token_cost, base_weight, access_count,
-                                       last_accessed_at, last_accessed_at, is_archived
-                                  FROM nodes_v1;
-            INSERT INTO node_aliases SELECT alias, node_id FROM node_aliases_v1;
-            DROP TABLE nodes_v1;
-            DROP TABLE node_aliases_v1;
-            -- (crear edges si no existía, FTS5 y triggers de §1.1)
-            COMMIT;
-        """)
-    if version < SCHEMA_VERSION:
+    if version == 0:
+        create_schema(conn)          # DDL completo de §1 (v3)
+    elif version == 2:
+        # v2 -> v3: solo se agrega coaccess_stats (fase 3).
+        conn.executescript(_COACCESS_DDL)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
+    elif version > SCHEMA_VERSION:
+        raise RuntimeError("la BD es más nueva que este código")
+    elif version < SCHEMA_VERSION:
+        raise NotImplementedError("migración pendiente")
+    return conn
 ```
 
 Regla: migraciones forward-only, siempre dentro de transacción, y `user_version`
-como única fuente de verdad.
+como única fuente de verdad. Historial de versiones:
+
+- **v1 → v2:** columnas generadas `label_lc`/`alias_lc`, `weight_updated_at`,
+  `idx_edges_target`, tablas FTS5 y triggers. SQLite no permite `ADD COLUMN` de
+  columnas generadas de forma portable: el camino seguro es tabla nueva +
+  copiado + rename.
+- **v2 → v3:** tabla `coaccess_stats` (aprendizaje de aristas, §1.4).
 
 ---
 
@@ -685,5 +706,7 @@ promotions` (calidad del match exacto), `hot_tokens_used / max_hot_tokens`
 
 1. ~~**Fase 2 — embeddings:**~~ **implementada** (tabla `node_embeddings` con
    sqlite-vec, fusión RRF de FTS5 + vector para semillas; ver §1.2).
-2. **Fase 3 — aristas aprendidas:** inferir relaciones de co-acceso (nodos usados juntos en el mismo contexto reciben aristas nuevas con peso inicial bajo).
+2. ~~**Fase 3 — aristas aprendidas:**~~ **implementada** (tabla `coaccess_stats`,
+   aristas `co_usado` creadas automáticamente al superar `coaccess_min_count`
+   co-accesos sin arista previa en ninguna dirección; peso inicial bajo).
 3. **Fase 4 — compactación:** job periódico que consolida los checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), purga aliases y embeddings huérfanos, y re-normaliza pesos.

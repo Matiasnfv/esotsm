@@ -7,13 +7,14 @@ Memoria jerárquica en tres capas para agentes LLM: **Contexto (caliente) ↔ RA
 
 ```
 coldmemory/
-  schema.py     Esquema SQLite v2 (WAL, columnas generadas, FTS5, migraciones)
+  schema.py     Esquema SQLite v3 (WAL, columnas generadas, FTS5, co-acceso, migraciones)
   pipeline.py   WarmNode, TieredMemoryConfig, Metrics, MemoryPipeline
   tokens.py     Estimación de tokens (tiktoken cl100k_base + fallback)
   embeddings.py Embedders (fastembed/ONNX multilingüe, hashing offline)
 tests/
   test_pipeline.py    Invariantes: desalojo, presupuesto caliente, grafo, persistencia
   test_embeddings.py  Tokens, embeddings, recuperación híbrida RRF
+  test_coaccess.py    Aprendizaje de aristas por co-acceso (fase 3)
 ```
 
 ## Uso
@@ -23,7 +24,7 @@ from coldmemory import MemoryPipeline, TieredMemoryConfig, create_embedder, init
 import sqlite3
 
 conn = sqlite3.connect("memory.db")
-init_db(conn)                      # crea el esquema v2 si la base es nueva
+init_db(conn)                      # crea el esquema v3 si la base es nueva
 conn.close()
 
 # Sin embedder: recuperación exacta + FTS5.
