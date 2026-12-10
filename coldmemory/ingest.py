@@ -235,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
     from .schema import init_db
     import sqlite3
 
+    db_dir = os.path.dirname(os.path.abspath(args.db))
+    os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(args.db)
     init_db(conn)
     conn.close()

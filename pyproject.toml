@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coldmemory"
+version = "0.4.0"
+description = "Memoria jerárquica en tres capas (contexto/RAM/SSD) para agentes LLM"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+tokens = ["tiktoken"]
+embeddings = ["sqlite-vec", "fastembed"]
+all = ["tiktoken", "sqlite-vec", "fastembed"]
+
+[project.scripts]
+coldmemory-ingest = "coldmemory.ingest:main"
+coldmemory-query = "coldmemory.query:main"
+
+[tool.setuptools.packages.find]
+include = ["coldmemory*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

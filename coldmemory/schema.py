@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _PRAGMAS = """
 PRAGMA journal_mode = WAL;
@@ -76,26 +76,26 @@ CREATE INDEX idx_edges_target ON edges(target_id, weight DESC, last_used_at DESC
 
 _FTS_DDL = """
 CREATE VIRTUAL TABLE nodes_fts USING fts5 (
-    label, summary,
+    label, summary, full_content,
     content = 'nodes', content_rowid = 'rowid',
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
 CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
-    INSERT INTO nodes_fts(rowid, label, summary)
-    VALUES (new.rowid, new.label, new.summary);
+    INSERT INTO nodes_fts(rowid, label, summary, full_content)
+    VALUES (new.rowid, new.label, new.summary, new.full_content);
 END;
 
 CREATE TRIGGER nodes_ad AFTER DELETE ON nodes BEGIN
-    INSERT INTO nodes_fts(nodes_fts, rowid, label, summary)
-    VALUES ('delete', old.rowid, old.label, old.summary);
+    INSERT INTO nodes_fts(nodes_fts, rowid, label, summary, full_content)
+    VALUES ('delete', old.rowid, old.label, old.summary, old.full_content);
 END;
 
-CREATE TRIGGER nodes_au AFTER UPDATE OF label, summary ON nodes BEGIN
-    INSERT INTO nodes_fts(nodes_fts, rowid, label, summary)
-    VALUES ('delete', old.rowid, old.label, old.summary);
-    INSERT INTO nodes_fts(rowid, label, summary)
-    VALUES (new.rowid, new.label, new.summary);
+CREATE TRIGGER nodes_au AFTER UPDATE OF label, summary, full_content ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, label, summary, full_content)
+    VALUES ('delete', old.rowid, old.label, old.summary, old.full_content);
+    INSERT INTO nodes_fts(rowid, label, summary, full_content)
+    VALUES (new.rowid, new.label, new.summary, new.full_content);
 END;
 
 CREATE VIRTUAL TABLE aliases_fts USING fts5 (
@@ -130,17 +130,49 @@ CREATE TABLE coaccess_stats (
 
 
 def create_schema(conn: sqlite3.Connection) -> None:
-    """Crea el esquema v3 completo (base de datos nueva)."""
+    """Crea el esquema v4 completo (base de datos nueva)."""
     conn.executescript(_PRAGMAS + _CORE_DDL + _FTS_DDL + _COACCESS_DDL)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
 
+# v3 -> v4: nodes_fts pasa a indexar también full_content (recall de términos
+# que solo aparecen en el cuerpo de los nodos). Se reconstruye la tabla FTS.
+_MIGRATE_V3_TO_V4 = """
+DROP TRIGGER IF EXISTS nodes_ai;
+DROP TRIGGER IF EXISTS nodes_ad;
+DROP TRIGGER IF EXISTS nodes_au;
+DROP TABLE IF EXISTS nodes_fts;
+CREATE VIRTUAL TABLE nodes_fts USING fts5 (
+    label, summary, full_content,
+    content = 'nodes', content_rowid = 'rowid',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
+    INSERT INTO nodes_fts(rowid, label, summary, full_content)
+    VALUES (new.rowid, new.label, new.summary, new.full_content);
+END;
+CREATE TRIGGER nodes_ad AFTER DELETE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, label, summary, full_content)
+    VALUES ('delete', old.rowid, old.label, old.summary, old.full_content);
+END;
+CREATE TRIGGER nodes_au AFTER UPDATE OF label, summary, full_content ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, label, summary, full_content)
+    VALUES ('delete', old.rowid, old.label, old.summary, old.full_content);
+    INSERT INTO nodes_fts(rowid, label, summary, full_content)
+    VALUES (new.rowid, new.label, new.summary, new.full_content);
+END;
+INSERT INTO nodes_fts(rowid, label, summary, full_content)
+    SELECT rowid, label, summary, full_content FROM nodes;
+"""
+
+
 def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Inicializa o valida la base de datos según PRAGMA user_version.
 
-    - user_version = 0: crea el esquema v3 desde cero.
+    - user_version = 0: crea el esquema v4 desde cero.
     - user_version = 2: migración a v3 (agrega coaccess_stats).
+    - user_version = 3: migración a v4 (FTS indexa full_content).
     - user_version = SCHEMA_VERSION: no-op.
     - cualquier otra versión intermedia: error explícito (migración
       forward-only pendiente) para no corruptar datos.
@@ -150,6 +182,10 @@ def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
         create_schema(conn)
     elif version == 2:
         conn.executescript(_COACCESS_DDL)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
+    elif version == 3:
+        conn.executescript(_MIGRATE_V3_TO_V4)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     elif version > SCHEMA_VERSION:
