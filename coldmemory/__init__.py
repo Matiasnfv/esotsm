@@ -13,6 +13,13 @@ from .embeddings import (
     HashingEmbedder,
     create_embedder,
 )
+from .agent import (
+    AgentTurn,
+    MemoryAgent,
+    MockLLM,
+    OpenAICompatibleLLM,
+    extract_keywords,
+)
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -26,4 +33,9 @@ __all__ = [
     "FastEmbedEmbedder",
     "HashingEmbedder",
     "create_embedder",
+    "AgentTurn",
+    "MemoryAgent",
+    "MockLLM",
+    "OpenAICompatibleLLM",
+    "extract_keywords",
 ]

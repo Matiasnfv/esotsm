@@ -11,11 +11,13 @@ coldmemory/
   pipeline.py   WarmNode, TieredMemoryConfig, Metrics, MemoryPipeline
   tokens.py     Estimación de tokens (tiktoken cl100k_base + fallback)
   embeddings.py Embedders (fastembed/ONNX multilingüe, hashing offline)
+  agent.py      MemoryAgent: keywords -> memoria -> LLM (OpenAI-compatible + mock)
 tests/
   test_pipeline.py    Invariantes: desalojo, presupuesto caliente, grafo, persistencia
   test_embeddings.py  Tokens, embeddings, recuperación híbrida RRF
   test_coaccess.py    Aprendizaje de aristas por co-acceso (fase 3)
   test_compact.py     Compactación: huérfanos, WAL checkpoint, FK (fase 4)
+  test_agent.py       Integración agente + memoria
 ```
 
 ## Uso
@@ -56,6 +58,38 @@ pipeline.close()      # vuelca estado pendiente y cierra
 Mantenimiento (fase 4): `pipeline.compact()` purga huérfanos, consolidada el
 WAL y re-normaliza pesos; `pipeline.delete_node(id)` borra nodos (las FK
 activas limpian aristas y aliases en cascade).
+
+## Agente con memoria
+
+`coldmemory.agent` conecta la memoria con un LLM real. El agente recibe un
+callable `llm(messages) -> str`, así que cualquier endpoint sirve:
+
+```python
+from coldmemory import MemoryAgent, MemoryPipeline, OpenAICompatibleLLM
+
+llm = OpenAICompatibleLLM(
+    model="llama-3.3-70b-versatile",
+    api_key="gsk_...",
+    base_url="https://api.groq.com/openai/v1",  # OpenAI, Groq, DeepSeek,
+)                                              # Ollama /v1, LM Studio...
+
+agent = MemoryAgent(MemoryPipeline("memory.db"), llm)
+turn = agent.ask("¿cómo va el despliegue del Proyecto Falcón?")
+print(turn.answer)
+# turn.keywords, turn.context_nodes muestran qué memoria se usó
+```
+
+Cada turno: extracción heurística de keywords → promoción desde SSD →
+contexto caliente inyectado en el system prompt → LLM → historial → enfriamiento.
+`MockLLM` permite probar todo offline (ver `agent_demo.py`).
+
+Demo en vivo:
+
+```
+python agent_demo.py                 # offline con MockLLM
+$env:COLDMEMORY_LLM_MODEL = "..."    # + COLDMEMORY_API_KEY / COLDMEMORY_BASE_URL
+python agent_demo.py                 # contra el proveedor real
+```
 
 ## Tests
 
