@@ -12,12 +12,14 @@ coldmemory/
   tokens.py     Estimación de tokens (tiktoken cl100k_base + fallback)
   embeddings.py Embedders (fastembed/ONNX multilingüe, hashing offline)
   agent.py      MemoryAgent: keywords -> memoria -> LLM (OpenAI-compatible + mock)
+  ingest.py     Ingesta markdown/texto -> anchor + chunks, con CLI
 tests/
   test_pipeline.py    Invariantes: desalojo, presupuesto caliente, grafo, persistencia
   test_embeddings.py  Tokens, embeddings, recuperación híbrida RRF
   test_coaccess.py    Aprendizaje de aristas por co-acceso (fase 3)
   test_compact.py     Compactación: huérfanos, WAL checkpoint, FK (fase 4)
   test_agent.py       Integración agente + memoria
+  test_ingest.py      Ingesta de documentos: chunks, idempotencia, troceo
 ```
 
 ## Uso
@@ -90,6 +92,21 @@ python agent_demo.py                 # offline con MockLLM
 $env:COLDMEMORY_LLM_MODEL = "..."    # + COLDMEMORY_API_KEY / COLDMEMORY_BASE_URL
 python agent_demo.py                 # contra el proveedor real
 ```
+
+## Ingesta de documentos
+
+`coldmemory.ingest` convierte markdown/texto plano en nodos del grafo: un
+`anchor` por documento y un `leaf` por sección/chunk, unidos por aristas
+`contiene`. La ingestión es idempotente por documento (al re-ingestar se
+reemplazan los chunks anteriores, sin duplicados).
+
+```
+python -m coldmemory.ingest ruta/a/docs --db memory.db
+python -m coldmemory.ingest doc1.md doc2.txt --chunk-tokens 250 --embedder auto
+```
+
+Los chunks quedan conectados al grafo por el anchor; las asociaciones entre
+chunks las aprende el co-acceso (fase 3) a medida que el agente los usa.
 
 ## Tests
 

@@ -199,6 +199,23 @@ Devuelve un reporte con filas purgadas y el estado del checkpoint. El pipeline
 abre sus conexiones con `PRAGMA foreign_keys = ON` (SQLite las trae apagadas
 por defecto), de modo que `ON DELETE CASCADE` funciona de verdad.
 
+### 1.6 Ingesta de documentos
+
+`coldmemory/ingest.py` convierte markdown o texto plano en nodos del grafo:
+
+- Un nodo `anchor` por documento (id = slug del archivo).
+- Un nodo `leaf` por sección/chunk (id = `doc_id#NNN`); las secciones markdown
+  son los chunks naturales, y las secciones gigantes se trocean por párrafo u
+  oración hasta `chunk_tokens`.
+- Aristas `contiene` del anchor a cada chunk.
+
+La ingestión es **idempotente por documento**: al re-ingestar el mismo archivo
+se reemplazan sus chunks anteriores (sin duplicados). Las asociaciones entre
+chunks las aprende después el co-acceso (fase 3) según el uso real del agente.
+
+CLI: `python -m coldmemory.ingest ruta/a/docs --db memory.db`
+(opciones `--chunk-tokens`, `--embedder none|auto|hash|fastembed`).
+
 ---
 
 ## 2. Estructuras en memoria (RAM tibia y contexto caliente)
